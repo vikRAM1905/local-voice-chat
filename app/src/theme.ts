@@ -1,0 +1,18 @@
+export const colors = {
+  bg: "#0B0D10",
+  bgElevated: "#12151A",
+  bgSoft: "#1A1F27",
+  stroke: "#2A313C",
+  text: "#F4F6F8",
+  textMuted: "#9AA3AF",
+  textDim: "#6B7380",
+  accent: "#5B8CFF",
+  accentSoft: "#1E2F55",
+  good: "#3DCF8E",
+  warn: "#E6B84D",
+  danger: "#F07178",
+  orb: "#7AA2FF",
+  orbGlow: "rgba(91, 140, 255, 0.35)",
+  userBubble: "#1E2F55",
+  assistantBubble: "#161B22",
+};

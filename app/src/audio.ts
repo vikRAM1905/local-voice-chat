@@ -1,55 +1,59 @@
-import { Audio, InterruptionModeAndroid, InterruptionModeIOS } from "expo-av";
+import {
+  AudioModule,
+  RecordingPresets,
+  createAudioPlayer,
+  requestRecordingPermissionsAsync,
+  setAudioModeAsync,
+  type AudioRecorder,
+} from "expo-audio";
 import * as FileSystem from "expo-file-system/legacy";
 import { Platform } from "react-native";
 
-let recording: Audio.Recording | null = null;
+let recorder: AudioRecorder | null = null;
+
+const RECORD_OPTS = {
+  ...RecordingPresets.HIGH_QUALITY,
+  isMeteringEnabled: true,
+};
 
 export async function prepareAudio() {
-  await Audio.requestPermissionsAsync();
-  await Audio.setAudioModeAsync({
-    allowsRecordingIOS: true,
-    playsInSilentModeIOS: true,
-    interruptionModeIOS: InterruptionModeIOS.DoNotMix,
-    interruptionModeAndroid: InterruptionModeAndroid.DoNotMix,
-    shouldDuckAndroid: true,
-    playThroughEarpieceAndroid: false,
-    staysActiveInBackground: false,
+  await requestRecordingPermissionsAsync();
+  await setAudioModeAsync({
+    playsInSilentMode: true,
+    allowsRecording: true,
+    interruptionMode: "doNotMix",
+    shouldPlayInBackground: false,
   });
 }
 
 export async function startRecording() {
   await prepareAudio();
-  if (recording) {
+  if (recorder) {
     try {
-      await recording.stopAndUnloadAsync();
+      await recorder.stop();
     } catch {
       /* ignore */
     }
-    recording = null;
+    recorder = null;
   }
 
-  const rec = new Audio.Recording();
-  const options =
-    Platform.OS === "web"
-      ? Audio.RecordingOptionsPresets.HIGH_QUALITY
-      : {
-          ...Audio.RecordingOptionsPresets.HIGH_QUALITY,
-          android: {
-            ...Audio.RecordingOptionsPresets.HIGH_QUALITY.android,
-            extension: ".m4a",
-            outputFormat: Audio.AndroidOutputFormat.MPEG_4,
-            audioEncoder: Audio.AndroidAudioEncoder.AAC,
-          },
-          ios: {
-            ...Audio.RecordingOptionsPresets.HIGH_QUALITY.ios,
-            extension: ".m4a",
-            outputFormat: Audio.IOSOutputFormat.MPEG4AAC,
-          },
-        };
+  recorder = new AudioModule.AudioRecorder(RECORD_OPTS);
+  await recorder.prepareToRecordAsync(RECORD_OPTS);
+  recorder.record();
+}
 
-  await rec.prepareToRecordAsync(options);
-  await rec.startAsync();
-  recording = rec;
+export function getMetering(): number {
+  if (!recorder) return -160;
+  try {
+    const status = recorder.getStatus();
+    return typeof status.metering === "number" ? status.metering : -160;
+  } catch {
+    return -160;
+  }
+}
+
+export function isRecordingNow(): boolean {
+  return !!recorder?.isRecording;
 }
 
 export async function stopRecording(): Promise<{
@@ -57,14 +61,14 @@ export async function stopRecording(): Promise<{
   base64: string;
   format: string;
 } | null> {
-  if (!recording) return null;
+  if (!recorder) return null;
   try {
-    await recording.stopAndUnloadAsync();
+    await recorder.stop();
   } catch {
     /* ignore */
   }
-  const uri = recording.getURI();
-  recording = null;
+  const uri = recorder.uri;
+  recorder = null;
   if (!uri) return null;
 
   const format = guessFormat(uri);
@@ -97,7 +101,6 @@ async function fetchAsBase64(uri: string): Promise<string> {
   for (let i = 0; i < bytes.length; i += chunk) {
     binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
   }
-  // btoa available on web
   return btoa(binary);
 }
 
@@ -142,6 +145,10 @@ function pcmToWavBase64(
 const playQueue: Array<() => Promise<void>> = [];
 let playing = false;
 
+export function isPlaybackBusy(): boolean {
+  return playing || playQueue.length > 0;
+}
+
 async function drainQueue() {
   if (playing) return;
   playing = true;
@@ -160,17 +167,29 @@ export function enqueuePcmPlayback(
   playQueue.push(async () => {
     const wavB64 = pcmToWavBase64(pcmBase64, sampleRate, channels);
     const dataUri = `data:audio/wav;base64,${wavB64}`;
-    const { sound } = await Audio.Sound.createAsync(
-      { uri: dataUri },
-      { shouldPlay: true }
-    );
+    const player = createAudioPlayer({ uri: dataUri });
     await new Promise<void>((resolve) => {
-      sound.setOnPlaybackStatusUpdate((status) => {
-        if (!status.isLoaded) return;
+      const sub = player.addListener("playbackStatusUpdate", (status) => {
         if (status.didJustFinish) {
-          sound.unloadAsync().finally(() => resolve());
+          sub.remove();
+          try {
+            player.release();
+          } catch {
+            /* ignore */
+          }
+          resolve();
         }
       });
+      player.play();
+      setTimeout(() => {
+        try {
+          sub.remove();
+          player.release();
+        } catch {
+          /* ignore */
+        }
+        resolve();
+      }, Math.max(3000, (pcmBase64.length / 2 / sampleRate) * 1000 + 2000));
     });
   });
   void drainQueue();

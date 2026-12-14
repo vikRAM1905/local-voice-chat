@@ -1,7 +1,20 @@
 export type LlmMode = "local" | "cloud" | "offline" | "unknown";
 
+export type PhoneAction = {
+  type: string;
+  number?: string;
+  phone?: string;
+  body?: string;
+  text?: string;
+  to?: string;
+  subject?: string;
+  url?: string;
+  query?: string;
+  name?: string;
+};
+
 export type ServerMessage =
-  | { type: "ready"; session_id: string; sample_rate: number; protocol: string }
+  | { type: "ready"; session_id: string; sample_rate: number; protocol: string; language?: string }
   | { type: "pong" }
   | { type: "mode"; mode: LlmMode; model?: string | null }
   | { type: "status"; phase: string }
@@ -16,14 +29,23 @@ export type ServerMessage =
       data: string;
       text?: string;
     }
+  | { type: "action"; action: PhoneAction }
   | { type: "error"; message: string }
-  | { type: "config_ok"; sample_rate: number; language?: string; preset?: string }
+  | {
+      type: "config_ok";
+      sample_rate: number;
+      language?: string;
+      preset?: string;
+      model?: string;
+      continuous_mode?: boolean;
+    }
   | {
       type: "language";
       language: string;
       label?: string;
       whisper?: string;
       tts_voice?: string;
+      model?: string;
     }
   | { type: "cleared" };
 
@@ -101,7 +123,11 @@ export class VoiceClient {
     this.send({ type: "ping" });
   }
 
-  setPreset(preset: "balanced" | "fast") {
+  setConfig(cfg: Record<string, unknown>) {
+    this.send({ type: "config", ...cfg });
+  }
+
+  setPreset(preset: "balanced" | "fast" | "quality") {
     this.send({ type: "config", preset });
   }
 

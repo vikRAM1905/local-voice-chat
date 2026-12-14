@@ -13,6 +13,7 @@ from typing import Any
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.actions import split_actions
 from app.config import Settings, get_settings
 from app.languages import SUPPORTED, get_profile
 from app.services.history import HistoryStore
@@ -71,11 +72,14 @@ def _apply_language(state: AppState, language: str) -> dict[str, Any]:
     profile = get_profile(language)
     state.settings.language = profile.code
     state.tts.set_language(profile.code)
+    # Reload Whisper (Tamil uses `small` for better accuracy)
+    asyncio.create_task(asyncio.to_thread(state.stt.reload_for_language))
     return {
         "language": profile.code,
         "label": profile.label,
         "whisper": profile.whisper_code,
         "tts_voice": state.settings.active_piper_voice(),
+        "model": state.settings.active_ollama_model(),
     }
 
 
@@ -90,7 +94,9 @@ async def health() -> dict[str, Any]:
         "language": profile.code,
         "language_label": profile.label,
         "llm": llm_health,
-        "stt_model": state.settings.whisper_model,
+        "stt_model": state.settings.active_whisper_model(),
+        "temperature": state.settings.temperature,
+        "continuous_mode": state.settings.continuous_mode,
         "tts": {
             "voice": state.tts.voice_id if state.tts._backend != "none" else state.settings.active_piper_voice(),
             "backend": state.tts.backend if state.tts._backend != "none" else "loading",
@@ -104,15 +110,53 @@ async def get_public_settings() -> dict[str, Any]:
     s = _state().settings
     return {
         "preset": s.preset,
+        "presets": [
+            {"id": "fast", "label": "Fast", "model": s.ollama_fast_model},
+            {"id": "balanced", "label": "Balanced", "model": s.ollama_model},
+            {
+                "id": "quality",
+                "label": "Best quality",
+                "model": s.ollama_tamil_model if s.language == "ta" else s.ollama_quality_model,
+            },
+        ],
+        "tamil_model": s.ollama_tamil_model,
         "language": s.language,
         "languages": [{"code": c, "label": get_profile(c).label} for c in SUPPORTED],
+        "temperature": s.temperature,
+        "max_tokens": s.max_tokens,
+        "continuous_mode": s.continuous_mode,
+        "auto_speak": s.auto_speak,
+        "custom_system_prompt": s.custom_system_prompt,
         "ollama_model": s.ollama_model,
         "ollama_fast_model": s.ollama_fast_model,
-        "whisper_model": s.whisper_model,
+        "ollama_quality_model": s.ollama_quality_model,
+        "ollama_tamil_model": s.ollama_tamil_model,
+        "whisper_model": s.active_whisper_model(),
         "piper_voice": s.active_piper_voice(),
         "groq_configured": bool(s.groq_api_key),
         "active_model": s.active_ollama_model(),
     }
+
+
+@app.post("/settings/update")
+async def update_settings(body: dict[str, Any]) -> dict[str, Any]:
+    state = _state()
+    s = state.settings
+    if "language" in body and str(body["language"]).lower() in SUPPORTED:
+        _apply_language(state, str(body["language"]).lower())
+    if "preset" in body and str(body["preset"]).lower() in {"fast", "balanced", "quality"}:
+        s.preset = str(body["preset"]).lower()
+    if "temperature" in body:
+        s.temperature = max(0.0, min(1.5, float(body["temperature"])))
+    if "max_tokens" in body:
+        s.max_tokens = max(64, min(2048, int(body["max_tokens"])))
+    if "continuous_mode" in body:
+        s.continuous_mode = bool(body["continuous_mode"])
+    if "auto_speak" in body:
+        s.auto_speak = bool(body["auto_speak"])
+    if "custom_system_prompt" in body:
+        s.custom_system_prompt = str(body["custom_system_prompt"] or "")
+    return {"ok": True, **(await get_public_settings())}
 
 
 @app.post("/settings/language")
@@ -127,8 +171,8 @@ async def set_language(body: dict[str, str]) -> dict[str, Any]:
 @app.post("/settings/preset")
 async def set_preset(body: dict[str, str]) -> dict[str, Any]:
     preset = (body.get("preset") or "").strip().lower()
-    if preset not in {"balanced", "fast"}:
-        return {"ok": False, "error": "preset must be 'balanced' or 'fast'"}
+    if preset not in {"balanced", "fast", "quality"}:
+        return {"ok": False, "error": "preset must be 'fast', 'balanced', or 'quality'"}
     state = _state()
     state.settings.preset = preset
     return {"ok": True, "preset": preset, "active_model": state.settings.active_ollama_model()}
@@ -175,6 +219,7 @@ async def _run_assistant_turn(
     lang = state.settings.language
     assistant_buf = ""
     sentence_remainder = ""
+    collected_actions: list[dict[str, Any]] = []
     try:
         async for token in state.llm.chat_stream(messages):
             assistant_buf += token
@@ -182,7 +227,10 @@ async def _run_assistant_turn(
             sentence_remainder += token
             sentences, sentence_remainder = split_sentences(sentence_remainder, language=lang)
             for sentence in sentences:
-                await _speak(ws, state, sentence)
+                spoken, acts = split_actions(sentence)
+                collected_actions.extend(acts)
+                if spoken and state.settings.auto_speak:
+                    await _speak(ws, state, spoken)
     except Exception as exc:
         logger.exception("LLM failed")
         await _send(ws, {"type": "error", "message": str(exc)})
@@ -191,11 +239,25 @@ async def _run_assistant_turn(
 
     leftover = sentence_remainder.strip()
     if leftover:
-        await _speak(ws, state, leftover)
+        spoken, acts = split_actions(leftover)
+        collected_actions.extend(acts)
+        if spoken and state.settings.auto_speak:
+            await _speak(ws, state, spoken)
 
-    if assistant_buf.strip():
+    display_text, end_actions = split_actions(assistant_buf)
+    for a in end_actions:
+        if a not in collected_actions:
+            collected_actions.append(a)
+
+    if display_text.strip():
+        state.history.add(session_id, "assistant", display_text.strip())
+        await _send(ws, {"type": "assistant_done", "text": display_text.strip()})
+    elif assistant_buf.strip():
         state.history.add(session_id, "assistant", assistant_buf.strip())
         await _send(ws, {"type": "assistant_done", "text": assistant_buf.strip()})
+
+    for action in collected_actions:
+        await _send(ws, {"type": "action", "action": action})
 
     await _send(ws, {"type": "status", "phase": "idle"})
 
@@ -291,13 +353,24 @@ async def voice_ws(websocket: WebSocket) -> None:
             elif mtype == "config":
                 if "sample_rate" in msg:
                     sample_rate = int(msg["sample_rate"])
-                if "preset" in msg and msg["preset"] in {"balanced", "fast"}:
+                if "preset" in msg and msg["preset"] in {"balanced", "fast", "quality"}:
                     state.settings.preset = msg["preset"]
                 if "language" in msg and msg["language"] in SUPPORTED:
                     info = _apply_language(state, msg["language"])
                     await _send(websocket, {"type": "language", **info})
+                if "temperature" in msg:
+                    state.settings.temperature = max(0.0, min(1.5, float(msg["temperature"])))
+                if "max_tokens" in msg:
+                    state.settings.max_tokens = max(64, min(2048, int(msg["max_tokens"])))
+                if "continuous_mode" in msg:
+                    state.settings.continuous_mode = bool(msg["continuous_mode"])
+                if "auto_speak" in msg:
+                    state.settings.auto_speak = bool(msg["auto_speak"])
+                if "custom_system_prompt" in msg:
+                    state.settings.custom_system_prompt = str(msg["custom_system_prompt"] or "")
                 if "session_id" in msg and msg["session_id"]:
                     session_id = str(msg["session_id"])
+                mode_info = await state.llm.health()
                 await _send(
                     websocket,
                     {
@@ -305,6 +378,11 @@ async def voice_ws(websocket: WebSocket) -> None:
                         "sample_rate": sample_rate,
                         "language": state.settings.language,
                         "preset": state.settings.preset,
+                        "model": mode_info.get("model") or state.settings.active_ollama_model(),
+                        "continuous_mode": state.settings.continuous_mode,
+                        "temperature": state.settings.temperature,
+                        "max_tokens": state.settings.max_tokens,
+                        "auto_speak": state.settings.auto_speak,
                     },
                 )
 
