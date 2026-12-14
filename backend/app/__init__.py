@@ -1,0 +1,1 @@
+"""Local Voice Chat backend."""

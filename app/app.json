@@ -1,0 +1,41 @@
+{
+  "expo": {
+    "name": "Local Voice",
+    "slug": "local-voice-chat",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "dark",
+    "scheme": "localvoice",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.localvoice.chat",
+      "infoPlist": {
+        "NSMicrophoneUsageDescription": "Local Voice needs the microphone for voice chat with your on-device Mac assistant.",
+        "UIBackgroundModes": []
+      }
+    },
+    "android": {
+      "package": "com.localvoice.chat",
+      "adaptiveIcon": {
+        "backgroundColor": "#1A1612",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "backgroundImage": "./assets/android-icon-background.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
+      },
+      "permissions": ["RECORD_AUDIO", "MODIFY_AUDIO_SETTINGS"],
+      "predictiveBackGestureEnabled": false
+    },
+    "web": {
+      "favicon": "./assets/favicon.png"
+    },
+    "plugins": [
+      [
+        "expo-av",
+        {
+          "microphonePermission": "Allow Local Voice to access your microphone for voice chat."
+        }
+      ]
+    ]
+  }
+}

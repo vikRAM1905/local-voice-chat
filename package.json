@@ -1,0 +1,12 @@
+{
+  "name": "local-voice-chat",
+  "private": true,
+  "scripts": {
+    "setup": "./scripts/setup.sh",
+    "backend": "./scripts/start-backend.sh",
+    "app": "./scripts/start-app.sh",
+    "app:web": "./scripts/start-app.sh web",
+    "app:ios": "./scripts/start-app.sh ios",
+    "app:android": "./scripts/start-app.sh android"
+  }
+}
