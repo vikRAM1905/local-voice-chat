@@ -35,14 +35,23 @@ Health check: [http://127.0.0.1:8787/health](http://127.0.0.1:8787/health)
 2. Use the Mac’s Tailscale IP (`100.x.x.x`) as the server URL: `http://100.x.x.x:8787`
 3. Keep the Mac awake with the backend running
 
+## Languages
+
+| Language | STT | TTS | LLM replies |
+|----------|-----|-----|-------------|
+| English | Whisper `base` (`en`) | Piper `en_US-lessac-medium` | English |
+| **தமிழ் (Tamil)** | Whisper `base` (`ta`) | Piper `ta_IN-google-medium` | Tamil script |
+
+Switch in the app **Settings → Language / மொழி**, or set `LANGUAGE=ta` in `backend/.env`.
+
 ## Models (defaults for 24 GB)
 
 | Preset | LLM | STT | TTS |
 |--------|-----|-----|-----|
-| Balanced | `qwen2.5:7b` | Whisper `base.en` | Piper `en_US-lessac-medium` |
-| Fast | `llama3.2:3b` | Whisper `base.en` | Piper / `say` |
+| Balanced | `qwen2.5:7b` | Whisper multilingual `base` | Piper EN / TA |
+| Fast | `llama3.2:3b` (English) | same | same |
 
-Change preset in the app Settings or set `PRESET=fast` in `backend/.env`.
+Tamil mode always uses the 7B model for better Tamil quality. Change preset in Settings or `PRESET=fast` in `backend/.env`.
 
 ## Cloud fallback (optional)
 

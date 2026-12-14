@@ -1,8 +1,9 @@
-"""Speech-to-text via faster-whisper."""
+"""Speech-to-text via faster-whisper (multilingual)."""
 
 from __future__ import annotations
 
 import io
+import logging
 import wave
 from typing import Optional
 
@@ -10,28 +11,34 @@ import numpy as np
 
 from app.config import Settings
 
+logger = logging.getLogger(__name__)
+
 
 class STTService:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self._model = None
+        self._loaded_name: Optional[str] = None
 
     def load(self) -> None:
-        if self._model is not None:
+        name = self.settings.whisper_model
+        if self._model is not None and self._loaded_name == name:
             return
         from faster_whisper import WhisperModel
 
+        logger.info("Loading Whisper model %s on %s", name, self.settings.whisper_device)
         self._model = WhisperModel(
-            self.settings.whisper_model,
+            name,
             device=self.settings.whisper_device,
             compute_type=self.settings.whisper_compute_type,
         )
+        self._loaded_name = name
 
     def transcribe_pcm16(
         self,
         pcm: bytes,
         sample_rate: int = 16000,
-        language: Optional[str] = "en",
+        language: Optional[str] = None,
     ) -> str:
         """Transcribe raw little-endian 16-bit mono PCM."""
         self.load()
@@ -40,21 +47,22 @@ class STTService:
         if not pcm:
             return ""
 
+        lang = language or self.settings.language_profile().whisper_code
         audio = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
         if audio.size == 0:
             return ""
 
         segments, _info = self._model.transcribe(
             audio,
-            language=language,
-            beam_size=1,
+            language=lang,
+            beam_size=5 if lang == "ta" else 1,
             vad_filter=True,
             without_timestamps=True,
         )
         parts = [seg.text.strip() for seg in segments if seg.text.strip()]
         return " ".join(parts).strip()
 
-    def transcribe_wav_bytes(self, wav_bytes: bytes) -> str:
+    def transcribe_wav_bytes(self, wav_bytes: bytes, language: Optional[str] = None) -> str:
         with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
             sr = wf.getframerate()
             nch = wf.getnchannels()
@@ -69,7 +77,21 @@ class STTService:
             pcm = mono.tobytes()
         if sr != 16000:
             pcm = _resample_pcm16(pcm, sr, 16000)
-        return self.transcribe_pcm16(pcm, sample_rate=16000)
+        return self.transcribe_pcm16(pcm, sample_rate=16000, language=language)
+
+    def transcribe_file(self, path: str, language: Optional[str] = None) -> str:
+        self.load()
+        assert self._model is not None
+        lang = language or self.settings.language_profile().whisper_code
+        segments, _info = self._model.transcribe(
+            path,
+            language=lang,
+            beam_size=5 if lang == "ta" else 1,
+            vad_filter=True,
+            without_timestamps=True,
+        )
+        parts = [seg.text.strip() for seg in segments if seg.text.strip()]
+        return " ".join(parts).strip()
 
 
 def _resample_pcm16(pcm: bytes, src_rate: int, dst_rate: int) -> bytes:

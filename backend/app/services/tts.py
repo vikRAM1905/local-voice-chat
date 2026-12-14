@@ -1,4 +1,4 @@
-"""Text-to-speech via Piper, with macOS `say` fallback."""
+"""Text-to-speech via Piper (English + Tamil), with macOS `say` English fallback."""
 
 from __future__ import annotations
 
@@ -10,9 +10,10 @@ import subprocess
 import tempfile
 import wave
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from app.config import Settings
+from app.languages import get_profile
 
 logger = logging.getLogger(__name__)
 
@@ -20,55 +21,83 @@ logger = logging.getLogger(__name__)
 class TTSService:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
-        self._voice = None
-        self._sample_rate = 22050
+        self._voices: dict[str, Any] = {}
+        self._sample_rates: dict[str, int] = {}
+        self._active_voice: Optional[str] = None
         self._backend = "none"
+        self._sample_rate = 22050
 
-    def load(self) -> None:
-        if self._voice is not None or self._backend == "say":
+    def load(self, voice_id: Optional[str] = None) -> None:
+        voice_id = voice_id or self.settings.active_piper_voice()
+        if voice_id in self._voices:
+            self._active_voice = voice_id
+            self._sample_rate = self._sample_rates.get(voice_id, 22050)
+            self._backend = "piper"
             return
 
         voices_dir = Path(self.settings.piper_voices_dir)
         voices_dir.mkdir(parents=True, exist_ok=True)
-        onnx = voices_dir / f"{self.settings.piper_voice}.onnx"
-        json_path = voices_dir / f"{self.settings.piper_voice}.onnx.json"
+        onnx = voices_dir / f"{voice_id}.onnx"
+        json_path = voices_dir / f"{voice_id}.onnx.json"
 
         if not onnx.exists():
-            self._download_voice(voices_dir)
+            self._download_voice(voice_id, voices_dir)
 
         if onnx.exists():
             try:
                 from piper_tts import PiperVoice
 
-                self._voice = PiperVoice.load(str(onnx))
-                # sample rate from config json if present
+                voice = PiperVoice.load(str(onnx))
+                sample_rate = 22050
                 if json_path.exists():
                     import json
 
                     meta = json.loads(json_path.read_text())
-                    self._sample_rate = int(
-                        meta.get("audio", {}).get("sample_rate", 22050)
-                    )
+                    sample_rate = int(meta.get("audio", {}).get("sample_rate", 22050))
+                self._voices[voice_id] = voice
+                self._sample_rates[voice_id] = sample_rate
+                self._active_voice = voice_id
+                self._sample_rate = sample_rate
                 self._backend = "piper"
-                logger.info("Piper TTS loaded: %s", self.settings.piper_voice)
+                logger.info("Piper TTS loaded: %s (%s Hz)", voice_id, sample_rate)
                 return
             except Exception as exc:
-                logger.warning("Piper load failed (%s); falling back to macOS say", exc)
+                logger.warning("Piper load failed for %s (%s)", voice_id, exc)
 
-        if shutil.which("say"):
+        # English-only fallback
+        if voice_id.startswith("en_") and shutil.which("say"):
             self._backend = "say"
+            self._active_voice = voice_id
+            self._sample_rate = 22050
+            logger.info("Using macOS say for English TTS")
+            return
+
+        if shutil.which("say") and not voice_id.startswith("ta_"):
+            self._backend = "say"
+            self._active_voice = voice_id
             self._sample_rate = 22050
             logger.info("Using macOS say for TTS")
             return
 
-        raise RuntimeError("No TTS backend available (Piper failed and `say` missing)")
+        raise RuntimeError(
+            f"No TTS backend for voice {voice_id}. "
+            "Download Piper Tamil voice ta_IN-google-medium or switch language."
+        )
 
-    def _download_voice(self, voices_dir: Path) -> None:
-        voice = self.settings.piper_voice
+    def set_language(self, language: str) -> None:
+        profile = get_profile(language)
+        voice = (
+            self.settings.piper_voice_ta
+            if profile.code == "ta"
+            else self.settings.piper_voice_en
+        )
+        self.load(voice)
+
+    def _download_voice(self, voice: str, voices_dir: Path) -> None:
         try:
             subprocess.run(
                 [
-                    "python3",
+                    "python",
                     "-m",
                     "piper_tts.download_voices",
                     voice,
@@ -79,11 +108,10 @@ class TTSService:
                 cwd=str(voices_dir.parent),
             )
         except Exception:
-            # Older / alternate CLI entry points
             try:
                 subprocess.run(
                     [
-                        "python3",
+                        "python",
                         "-m",
                         "piper.download_voices",
                         voice,
@@ -105,6 +133,11 @@ class TTSService:
         self.load()
         return self._backend
 
+    @property
+    def voice_id(self) -> str:
+        self.load()
+        return self._active_voice or self.settings.active_piper_voice()
+
     def synthesize(self, text: str) -> bytes:
         """Return raw PCM16 mono bytes for the given text."""
         self.load()
@@ -112,15 +145,15 @@ class TTSService:
         if not text:
             return b""
 
-        if self._backend == "piper" and self._voice is not None:
+        if self._backend == "piper" and self._active_voice in self._voices:
             return self._synthesize_piper(text)
         return self._synthesize_say(text)
 
     def _synthesize_piper(self, text: str) -> bytes:
+        voice = self._voices[self._active_voice]  # type: ignore[index]
         buf = io.BytesIO()
         with wave.open(buf, "wb") as wf:
-            # PiperVoice.synthesize_wav writes a full WAV
-            self._voice.synthesize_wav(text, wf)
+            voice.synthesize_wav(text, wf)
         wav_bytes = buf.getvalue()
         with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
             self._sample_rate = wf.getframerate()
@@ -156,9 +189,9 @@ class TTSService:
         return await asyncio.to_thread(self.synthesize, text)
 
 
-def split_sentences(buffer: str) -> tuple[list[str], str]:
+def split_sentences(buffer: str, language: str = "en") -> tuple[list[str], str]:
     """Split completed sentences; return (sentences, remainder)."""
-    endings = {".", "!", "?", "\n"}
+    endings = get_profile(language).sentence_endings
     sentences: list[str] = []
     start = 0
     for i, ch in enumerate(buffer):

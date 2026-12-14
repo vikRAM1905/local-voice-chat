@@ -17,6 +17,7 @@ import { LlmMode, ServerMessage, VoiceClient } from "./src/voiceClient";
 
 const STORAGE_URL = "lvc_server_url";
 const STORAGE_PRESET = "lvc_preset";
+const STORAGE_LANG = "lvc_language";
 const DEFAULT_URL = "http://127.0.0.1:8787";
 
 type ChatLine = { id: string; role: "user" | "assistant" | "system"; text: string };
@@ -24,6 +25,7 @@ type ChatLine = { id: string; role: "user" | "assistant" | "system"; text: strin
 export default function App() {
   const [serverUrl, setServerUrl] = useState(DEFAULT_URL);
   const [preset, setPreset] = useState<"balanced" | "fast">("balanced");
+  const [language, setLanguage] = useState<"en" | "ta">("en");
   const [connected, setConnected] = useState(false);
   const [mode, setMode] = useState<LlmMode>("unknown");
   const [model, setModel] = useState<string | null>(null);
@@ -101,6 +103,10 @@ export default function App() {
         enqueuePcmPlayback(msg.data, msg.sample_rate, msg.channels);
       } else if (msg.type === "error") {
         setError(msg.message);
+      } else if (msg.type === "language") {
+        if (msg.language === "en" || msg.language === "ta") {
+          setLanguage(msg.language);
+        }
       } else if (msg.type === "cleared") {
         setLines([]);
       }
@@ -136,9 +142,21 @@ export default function App() {
       const savedPreset =
         ((await AsyncStorage.getItem(STORAGE_PRESET)) as "balanced" | "fast") ||
         "balanced";
+      const savedLang =
+        ((await AsyncStorage.getItem(STORAGE_LANG)) as "en" | "ta") || "en";
       setServerUrl(savedUrl);
       setPreset(savedPreset);
+      setLanguage(savedLang);
       await connect(savedUrl);
+      // Apply language after socket opens
+      setTimeout(() => {
+        try {
+          clientRef.current?.setPreset(savedPreset);
+          clientRef.current?.setLanguage(savedLang);
+        } catch {
+          /* ignore */
+        }
+      }, 400);
     })();
     return () => {
       clientRef.current?.close();
@@ -149,12 +167,16 @@ export default function App() {
   const saveSettings = async () => {
     await AsyncStorage.setItem(STORAGE_URL, serverUrl.trim());
     await AsyncStorage.setItem(STORAGE_PRESET, preset);
+    await AsyncStorage.setItem(STORAGE_LANG, language);
     await connect(serverUrl.trim());
-    try {
-      clientRef.current?.setPreset(preset);
-    } catch {
-      /* connect race */
-    }
+    setTimeout(() => {
+      try {
+        clientRef.current?.setPreset(preset);
+        clientRef.current?.setLanguage(language);
+      } catch {
+        /* connect race */
+      }
+    }, 400);
     setShowSettings(false);
   };
 
@@ -209,7 +231,8 @@ export default function App() {
         <View>
           <Text style={styles.brand}>Local Voice</Text>
           <Text style={styles.sub}>
-            {model ? `${modeLabel} · ${model}` : modeLabel}
+            {language === "ta" ? "தமிழ்" : "English"}
+            {model ? ` · ${modeLabel} · ${model}` : ` · ${modeLabel}`}
           </Text>
         </View>
         <View style={styles.headerRight}>
@@ -234,6 +257,27 @@ export default function App() {
             placeholder="http://192.168.x.x:8787"
             placeholderTextColor="#8A8175"
           />
+          <Text style={styles.label}>Language / மொழி</Text>
+          <View style={styles.row}>
+            {(
+              [
+                { code: "en", label: "English" },
+                { code: "ta", label: "தமிழ்" },
+              ] as const
+            ).map((opt) => (
+              <Pressable
+                key={opt.code}
+                onPress={() => setLanguage(opt.code)}
+                style={[styles.chip, language === opt.code && styles.chipOn]}
+              >
+                <Text
+                  style={[styles.chipText, language === opt.code && styles.chipTextOn]}
+                >
+                  {opt.label}
+                </Text>
+              </Pressable>
+            ))}
+          </View>
           <Text style={styles.label}>Preset</Text>
           <View style={styles.row}>
             {(["balanced", "fast"] as const).map((p) => (
@@ -248,6 +292,12 @@ export default function App() {
               </Pressable>
             ))}
           </View>
+          {language === "ta" ? (
+            <Text style={styles.langHint}>
+              தமிழ்: Whisper STT + Piper ta_IN குரல். பதில்கள் தமிழ் எழுத்தில் வரும் (7B
+              மாடல் பரிந்துரை).
+            </Text>
+          ) : null}
           <View style={styles.row}>
             <Pressable style={styles.primaryBtn} onPress={saveSettings}>
               <Text style={styles.primaryBtnText}>Save & reconnect</Text>
@@ -265,7 +315,9 @@ export default function App() {
       <ScrollView style={styles.chat} contentContainerStyle={styles.chatContent}>
         {lines.length === 0 ? (
           <Text style={styles.hint}>
-            Hold the mic and speak. Your Mac runs Whisper + Ollama locally — free and unlimited.
+            {language === "ta"
+              ? "மைக்ரோஃபோனை அழுத்தி தமிழில் பேசுங்கள். Whisper + Ollama உங்கள் Mac-இல் இயங்கும்."
+              : "Hold the mic and speak. Your Mac runs Whisper + Ollama locally — free and unlimited."}
           </Text>
         ) : (
           lines.map((line) => (
@@ -276,7 +328,15 @@ export default function App() {
                 line.role === "user" ? styles.userBubble : styles.assistantBubble,
               ]}
             >
-              <Text style={styles.bubbleRole}>{line.role === "user" ? "You" : "Assistant"}</Text>
+              <Text style={styles.bubbleRole}>
+                {line.role === "user"
+                  ? language === "ta"
+                    ? "நீங்கள்"
+                    : "You"
+                  : language === "ta"
+                    ? "உதவியாளர்"
+                    : "Assistant"}
+              </Text>
               <Text style={styles.bubbleText}>{line.text}</Text>
             </View>
           ))
@@ -295,13 +355,13 @@ export default function App() {
           style={styles.textBox}
           value={draft}
           onChangeText={setDraft}
-          placeholder="Or type a message…"
+          placeholder={language === "ta" ? "அல்லது தட்டச்சு செய்யுங்கள்…" : "Or type a message…"}
           placeholderTextColor="#8A8175"
           onSubmitEditing={sendText}
           returnKeyType="send"
         />
         <Pressable style={styles.sendBtn} onPress={sendText}>
-          <Text style={styles.sendBtnText}>Send</Text>
+          <Text style={styles.sendBtnText}>{language === "ta" ? "அனுப்பு" : "Send"}</Text>
         </Pressable>
       </View>
 
@@ -311,10 +371,24 @@ export default function App() {
           onPressOut={onPressOutMic}
           style={[styles.mic, recording && styles.micActive, !connected && styles.micDisabled]}
         >
-          <Text style={styles.micText}>{recording ? "Listening…" : "Hold to talk"}</Text>
+          <Text style={styles.micText}>
+            {recording
+              ? language === "ta"
+                ? "கேட்கிறது…"
+                : "Listening…"
+              : language === "ta"
+                ? "அழுத்தி பேசுங்கள்"
+                : "Hold to talk"}
+          </Text>
         </Pressable>
         <Text style={styles.micHint}>
-          {connected ? `Phase: ${phase}` : "Not connected to Mac backend"}
+          {connected
+            ? language === "ta"
+              ? `நிலை: ${phase}`
+              : `Phase: ${phase}`
+            : language === "ta"
+              ? "Mac சேவையுடன் இணைக்கப்படவில்லை"
+              : "Not connected to Mac backend"}
         </Text>
       </View>
     </SafeAreaView>
@@ -414,6 +488,11 @@ const styles = StyleSheet.create({
   },
   chipTextOn: {
     color: "#FFF",
+  },
+  langHint: {
+    color: "#A89B8C",
+    fontSize: 12,
+    lineHeight: 18,
   },
   primaryBtn: {
     backgroundColor: "#C4A35A",

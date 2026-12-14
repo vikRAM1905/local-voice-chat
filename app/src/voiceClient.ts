@@ -17,7 +17,14 @@ export type ServerMessage =
       text?: string;
     }
   | { type: "error"; message: string }
-  | { type: "config_ok"; sample_rate: number }
+  | { type: "config_ok"; sample_rate: number; language?: string; preset?: string }
+  | {
+      type: "language";
+      language: string;
+      label?: string;
+      whisper?: string;
+      tts_voice?: string;
+    }
   | { type: "cleared" };
 
 export type VoiceClientHandlers = {
@@ -96,6 +103,10 @@ export class VoiceClient {
 
   setPreset(preset: "balanced" | "fast") {
     this.send({ type: "config", preset });
+  }
+
+  setLanguage(language: "en" | "ta") {
+    this.send({ type: "config", language });
   }
 
   clearHistory() {

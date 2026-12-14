@@ -14,6 +14,7 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import Settings, get_settings
+from app.languages import SUPPORTED, get_profile
 from app.services.history import HistoryStore
 from app.services.llm import LLMService
 from app.services.stt import STTService
@@ -37,10 +38,18 @@ async def lifespan(app: FastAPI):
     settings = get_settings()
     state = AppState(settings)
     app.state.voice = state
-    # Warm STT/TTS in background so first request is faster
     asyncio.create_task(asyncio.to_thread(state.stt.load))
     asyncio.create_task(asyncio.to_thread(state.tts.load))
-    logger.info("Local Voice Chat starting on %s:%s", settings.host, settings.port)
+    # Prefetch Tamil voice in background so switching is fast
+    asyncio.create_task(
+        asyncio.to_thread(state.tts.load, settings.piper_voice_ta)
+    )
+    logger.info(
+        "Local Voice Chat starting on %s:%s language=%s",
+        settings.host,
+        settings.port,
+        settings.language,
+    )
     yield
 
 
@@ -58,17 +67,32 @@ def _state() -> AppState:
     return app.state.voice
 
 
+def _apply_language(state: AppState, language: str) -> dict[str, Any]:
+    profile = get_profile(language)
+    state.settings.language = profile.code
+    state.tts.set_language(profile.code)
+    return {
+        "language": profile.code,
+        "label": profile.label,
+        "whisper": profile.whisper_code,
+        "tts_voice": state.settings.active_piper_voice(),
+    }
+
+
 @app.get("/health")
 async def health() -> dict[str, Any]:
     state = _state()
     llm_health = await state.llm.health()
+    profile = state.settings.language_profile()
     return {
         "ok": True,
         "preset": state.settings.preset,
+        "language": profile.code,
+        "language_label": profile.label,
         "llm": llm_health,
         "stt_model": state.settings.whisper_model,
         "tts": {
-            "voice": state.settings.piper_voice,
+            "voice": state.tts.voice_id if state.tts._backend != "none" else state.settings.active_piper_voice(),
             "backend": state.tts.backend if state.tts._backend != "none" else "loading",
             "sample_rate": state.tts.sample_rate if state.tts._backend != "none" else None,
         },
@@ -80,13 +104,24 @@ async def get_public_settings() -> dict[str, Any]:
     s = _state().settings
     return {
         "preset": s.preset,
+        "language": s.language,
+        "languages": [{"code": c, "label": get_profile(c).label} for c in SUPPORTED],
         "ollama_model": s.ollama_model,
         "ollama_fast_model": s.ollama_fast_model,
         "whisper_model": s.whisper_model,
-        "piper_voice": s.piper_voice,
+        "piper_voice": s.active_piper_voice(),
         "groq_configured": bool(s.groq_api_key),
         "active_model": s.active_ollama_model(),
     }
+
+
+@app.post("/settings/language")
+async def set_language(body: dict[str, str]) -> dict[str, Any]:
+    language = (body.get("language") or "").strip().lower()
+    if language not in SUPPORTED:
+        return {"ok": False, "error": f"language must be one of {list(SUPPORTED)}"}
+    info = _apply_language(_state(), language)
+    return {"ok": True, **info}
 
 
 @app.post("/settings/preset")
@@ -96,8 +131,6 @@ async def set_preset(body: dict[str, str]) -> dict[str, Any]:
         return {"ok": False, "error": "preset must be 'balanced' or 'fast'"}
     state = _state()
     state.settings.preset = preset
-    get_settings.cache_clear()
-    # Keep in-memory settings object in sync for this process
     return {"ok": True, "preset": preset, "active_model": state.settings.active_ollama_model()}
 
 
@@ -106,57 +139,40 @@ async def _send(ws: WebSocket, payload: dict[str, Any]) -> None:
 
 
 def _transcribe_encoded(state: AppState, raw: bytes, fmt: str) -> str:
-    """Decode a recorded clip to PCM and transcribe."""
+    """Decode a recorded clip and transcribe in the active language."""
     import tempfile
     from pathlib import Path
 
+    lang = state.settings.language_profile().whisper_code
     suffix = f".{fmt}" if fmt else ".wav"
     if fmt in {"pcm", "pcm_s16le", "raw"}:
-        return state.stt.transcribe_pcm16(raw, sample_rate=16000)
+        return state.stt.transcribe_pcm16(raw, sample_rate=16000, language=lang)
 
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / f"utterance{suffix}"
         path.write_bytes(raw)
-        # Prefer WAV path when possible; otherwise let Whisper/av decode
         if fmt in {"wav", "wave"}:
-            return state.stt.transcribe_wav_bytes(raw)
-        state.stt.load()
-        assert state.stt._model is not None
-        segments, _info = state.stt._model.transcribe(
-            str(path),
-            language="en",
-            beam_size=1,
-            vad_filter=True,
-            without_timestamps=True,
-        )
-        parts = [seg.text.strip() for seg in segments if seg.text.strip()]
-        return " ".join(parts).strip()
+            return state.stt.transcribe_wav_bytes(raw, language=lang)
+        return state.stt.transcribe_file(str(path), language=lang)
 
 
-async def _handle_utterance(
+async def _run_assistant_turn(
     ws: WebSocket,
     state: AppState,
     session_id: str,
-    pcm: bytes,
-    sample_rate: int,
+    user_text: str,
 ) -> None:
-    await _send(ws, {"type": "status", "phase": "transcribing"})
-    text = await asyncio.to_thread(state.stt.transcribe_pcm16, pcm, sample_rate)
-    if not text:
-        await _send(ws, {"type": "error", "message": "No speech detected"})
-        await _send(ws, {"type": "status", "phase": "idle"})
-        return
+    await _send(ws, {"type": "transcript", "role": "user", "text": user_text})
+    state.history.add(session_id, "user", user_text)
 
-    await _send(ws, {"type": "transcript", "role": "user", "text": text})
-    state.history.add(session_id, "user", text)
-
-    messages = [{"role": "system", "content": state.settings.system_prompt}]
+    messages = [{"role": "system", "content": state.settings.system_prompt()}]
     messages.extend(state.history.recent(session_id, limit=12))
 
     await _send(ws, {"type": "status", "phase": "thinking"})
     mode_info = await state.llm.health()
     await _send(ws, {"type": "mode", "mode": mode_info["mode"], "model": mode_info.get("model")})
 
+    lang = state.settings.language
     assistant_buf = ""
     sentence_remainder = ""
     try:
@@ -164,7 +180,7 @@ async def _handle_utterance(
             assistant_buf += token
             await _send(ws, {"type": "assistant_delta", "text": token})
             sentence_remainder += token
-            sentences, sentence_remainder = split_sentences(sentence_remainder)
+            sentences, sentence_remainder = split_sentences(sentence_remainder, language=lang)
             for sentence in sentences:
                 await _speak(ws, state, sentence)
     except Exception as exc:
@@ -173,7 +189,6 @@ async def _handle_utterance(
         await _send(ws, {"type": "status", "phase": "idle"})
         return
 
-    # Flush remaining partial sentence
     leftover = sentence_remainder.strip()
     if leftover:
         await _speak(ws, state, leftover)
@@ -185,8 +200,29 @@ async def _handle_utterance(
     await _send(ws, {"type": "status", "phase": "idle"})
 
 
+async def _handle_utterance(
+    ws: WebSocket,
+    state: AppState,
+    session_id: str,
+    pcm: bytes,
+    sample_rate: int,
+) -> None:
+    await _send(ws, {"type": "status", "phase": "transcribing"})
+    lang = state.settings.language_profile().whisper_code
+    text = await asyncio.to_thread(
+        state.stt.transcribe_pcm16, pcm, sample_rate, lang
+    )
+    if not text:
+        await _send(ws, {"type": "error", "message": "No speech detected / பேச்சு கண்டறியப்படவில்லை"})
+        await _send(ws, {"type": "status", "phase": "idle"})
+        return
+    await _run_assistant_turn(ws, state, session_id, text)
+
+
 async def _speak(ws: WebSocket, state: AppState, text: str) -> None:
     await _send(ws, {"type": "status", "phase": "speaking"})
+    # Ensure Tamil/English voice matches current language
+    state.tts.set_language(state.settings.language)
     pcm = await state.tts.synthesize_async(text)
     if not pcm:
         return
@@ -212,6 +248,7 @@ async def voice_ws(websocket: WebSocket) -> None:
     audio_buf = bytearray()
     recording = False
 
+    profile = state.settings.language_profile()
     await _send(
         websocket,
         {
@@ -219,12 +256,22 @@ async def voice_ws(websocket: WebSocket) -> None:
             "session_id": session_id,
             "sample_rate": sample_rate,
             "protocol": "pcm_s16le_base64",
+            "language": profile.code,
         },
     )
     mode_info = await state.llm.health()
     await _send(
         websocket,
         {"type": "mode", "mode": mode_info["mode"], "model": mode_info.get("model")},
+    )
+    await _send(
+        websocket,
+        {
+            "type": "language",
+            "language": profile.code,
+            "label": profile.label,
+            "tts_voice": state.settings.active_piper_voice(),
+        },
     )
 
     try:
@@ -246,54 +293,30 @@ async def voice_ws(websocket: WebSocket) -> None:
                     sample_rate = int(msg["sample_rate"])
                 if "preset" in msg and msg["preset"] in {"balanced", "fast"}:
                     state.settings.preset = msg["preset"]
+                if "language" in msg and msg["language"] in SUPPORTED:
+                    info = _apply_language(state, msg["language"])
+                    await _send(websocket, {"type": "language", **info})
                 if "session_id" in msg and msg["session_id"]:
                     session_id = str(msg["session_id"])
-                await _send(websocket, {"type": "config_ok", "sample_rate": sample_rate})
+                await _send(
+                    websocket,
+                    {
+                        "type": "config_ok",
+                        "sample_rate": sample_rate,
+                        "language": state.settings.language,
+                        "preset": state.settings.preset,
+                    },
+                )
 
             elif mtype == "clear":
                 state.history.clear(session_id)
                 await _send(websocket, {"type": "cleared"})
 
             elif mtype == "text":
-                # Text-only turn (useful when STT unavailable / typing)
                 user_text = (msg.get("text") or "").strip()
                 if not user_text:
                     continue
-                # Reuse utterance path with empty audio by injecting history + LLM
-                await _send(websocket, {"type": "transcript", "role": "user", "text": user_text})
-                state.history.add(session_id, "user", user_text)
-                messages = [{"role": "system", "content": state.settings.system_prompt}]
-                messages.extend(state.history.recent(session_id, limit=12))
-                await _send(websocket, {"type": "status", "phase": "thinking"})
-                mode_info = await state.llm.health()
-                await _send(
-                    websocket,
-                    {"type": "mode", "mode": mode_info["mode"], "model": mode_info.get("model")},
-                )
-                assistant_buf = ""
-                sentence_remainder = ""
-                try:
-                    async for token in state.llm.chat_stream(messages):
-                        assistant_buf += token
-                        await _send(websocket, {"type": "assistant_delta", "text": token})
-                        sentence_remainder += token
-                        sentences, sentence_remainder = split_sentences(sentence_remainder)
-                        for sentence in sentences:
-                            await _speak(websocket, state, sentence)
-                except Exception as exc:
-                    await _send(websocket, {"type": "error", "message": str(exc)})
-                    await _send(websocket, {"type": "status", "phase": "idle"})
-                    continue
-                leftover = sentence_remainder.strip()
-                if leftover:
-                    await _speak(websocket, state, leftover)
-                if assistant_buf.strip():
-                    state.history.add(session_id, "assistant", assistant_buf.strip())
-                    await _send(
-                        websocket,
-                        {"type": "assistant_done", "text": assistant_buf.strip()},
-                    )
-                await _send(websocket, {"type": "status", "phase": "idle"})
+                await _run_assistant_turn(websocket, state, session_id, user_text)
 
             elif mtype == "record_start":
                 recording = True
@@ -323,21 +346,20 @@ async def voice_ws(websocket: WebSocket) -> None:
                 await _handle_utterance(websocket, state, session_id, pcm, sample_rate)
 
             elif mtype == "utterance":
-                # Full recorded clip (m4a/webm/wav/caf) as base64 — preferred for Expo
                 b64 = msg.get("data") or ""
                 fmt = (msg.get("format") or "wav").lower().lstrip(".")
                 try:
-                    raw = base64.b64decode(b64)
+                    raw_audio = base64.b64decode(b64)
                 except Exception:
                     await _send(websocket, {"type": "error", "message": "Bad utterance audio"})
                     continue
-                if not raw:
+                if not raw_audio:
                     await _send(websocket, {"type": "error", "message": "Empty recording"})
                     continue
                 await _send(websocket, {"type": "status", "phase": "transcribing"})
                 try:
                     text = await asyncio.to_thread(
-                        _transcribe_encoded, state, raw, fmt
+                        _transcribe_encoded, state, raw_audio, fmt
                     )
                 except Exception as exc:
                     logger.exception("STT failed")
@@ -345,43 +367,13 @@ async def voice_ws(websocket: WebSocket) -> None:
                     await _send(websocket, {"type": "status", "phase": "idle"})
                     continue
                 if not text:
-                    await _send(websocket, {"type": "error", "message": "No speech detected"})
-                    await _send(websocket, {"type": "status", "phase": "idle"})
-                    continue
-                await _send(websocket, {"type": "transcript", "role": "user", "text": text})
-                state.history.add(session_id, "user", text)
-                messages = [{"role": "system", "content": state.settings.system_prompt}]
-                messages.extend(state.history.recent(session_id, limit=12))
-                await _send(websocket, {"type": "status", "phase": "thinking"})
-                mode_info = await state.llm.health()
-                await _send(
-                    websocket,
-                    {"type": "mode", "mode": mode_info["mode"], "model": mode_info.get("model")},
-                )
-                assistant_buf = ""
-                sentence_remainder = ""
-                try:
-                    async for token in state.llm.chat_stream(messages):
-                        assistant_buf += token
-                        await _send(websocket, {"type": "assistant_delta", "text": token})
-                        sentence_remainder += token
-                        sentences, sentence_remainder = split_sentences(sentence_remainder)
-                        for sentence in sentences:
-                            await _speak(websocket, state, sentence)
-                except Exception as exc:
-                    await _send(websocket, {"type": "error", "message": str(exc)})
-                    await _send(websocket, {"type": "status", "phase": "idle"})
-                    continue
-                leftover = sentence_remainder.strip()
-                if leftover:
-                    await _speak(websocket, state, leftover)
-                if assistant_buf.strip():
-                    state.history.add(session_id, "assistant", assistant_buf.strip())
                     await _send(
                         websocket,
-                        {"type": "assistant_done", "text": assistant_buf.strip()},
+                        {"type": "error", "message": "No speech detected / பேச்சு கண்டறியப்படவில்லை"},
                     )
-                await _send(websocket, {"type": "status", "phase": "idle"})
+                    await _send(websocket, {"type": "status", "phase": "idle"})
+                    continue
+                await _run_assistant_turn(websocket, state, session_id, text)
 
             else:
                 await _send(
